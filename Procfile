@@ -1,2 +1,2 @@
 
-worker: python sk.py
+worker: python main.py
