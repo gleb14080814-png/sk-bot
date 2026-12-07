@@ -1,0 +1,337 @@
+import telebot
+from telebot import types
+import sqlite3, time, os
+
+# ============ НАСТРОЙКИ ============
+# ВАЖНО: Токен берется из переменной окружения на хостинге
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "9294565964:AAFjuagvVbtNA_1tzP0E2RgEirbw5D-X6MY")
+OWNER_ID = 8202480142
+SK_NAME = "Строительная Компания"
+MAX_BUILDS = 140
+MAX_WARNS = 3
+
+DB_FILE = "sk_new_database.db"
+
+bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
+conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+cursor = conn.cursor()
+
+# ============ БД ============
+cursor.execute("""CREATE TABLE IF NOT EXISTS members (
+    user_id INTEGER PRIMARY KEY,
+    tg_name TEXT,
+    game_tag TEXT DEFAULT 'Не указан',
+    rank INTEGER DEFAULT 1,
+    low_builds INTEGER DEFAULT 0,
+    mid_builds INTEGER DEFAULT 0,
+    high_builds INTEGER DEFAULT 0,
+    warns INTEGER DEFAULT 0,
+    preds INTEGER DEFAULT 0
+)""")
+conn.commit()
+
+# ============ ХЕЛПЕРЫ ============
+def esc(t):
+    if t is None:
+        t = ""
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def get_user(u):
+    uid = u.id if hasattr(u, "id") else int(u)
+    name = getattr(u, "first_name", "Игрок")
+    dr = 5 if uid == OWNER_ID else 1
+    cursor.execute("SELECT * FROM members WHERE user_id=?", (uid,))
+    r = cursor.fetchone()
+    if not r:
+        cursor.execute(
+            "INSERT INTO members (user_id, tg_name, rank) VALUES (?,?,?)",
+            (uid, name, dr),
+        )
+    else:
+        nr = 5 if uid == OWNER_ID else (r[3] or 1)
+        cursor.execute(
+            "UPDATE members SET tg_name=?, rank=? WHERE user_id=?",
+            (name, nr, uid),
+        )
+    conn.commit()
+    cursor.execute("SELECT * FROM members WHERE user_id=?", (uid,))
+    return cursor.fetchone()
+
+def get_rank(uid):
+    if uid == OWNER_ID:
+        return 5
+    cursor.execute("SELECT rank FROM members WHERE user_id=?", (uid,))
+    r = cursor.fetchone()
+    return r[0] if (r and r[0]) else 1
+
+def r_title(r):
+    return {5: "👑 Владелец компании [5]", 4: "⭐️ Главный зам [4]", 3: "🛡 Заместитель [3]", 2: "📋 Бригадир [2]", 1: "👷 Работник [1]"}.get(r, "👷 Работник [1]")
+
+def r_icon(r):
+    return {5: "👑", 4: "⭐️", 3: "🛡", 2: "📋", 1: "👷"}.get(r, "👷")
+
+def pbar(c, t):
+    if t <= 0: return "⬜️" * 10
+    f = min(10, int((c / t) * 10))
+    return "🟩" * f + "⬜️" * (10 - f)
+
+def user_link(u):
+    return f"<a href='tg://user?id={u.id}'>{esc(u.first_name)}</a>"
+
+def main_menu():
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("📊 Моя стата", callback_data="my_stat"),
+        types.InlineKeyboardButton("🏢 Состав СК", callback_data="list_sk"),
+        types.InlineKeyboardButton("🏆 Топ СК", callback_data="top_sk"),
+        types.InlineKeyboardButton("📖 Все команды", callback_data="help_cmds"),
+    )
+    return kb
+
+# ============ СТАРТ / ХЕЛП ============
+@bot.message_handler(commands=["start", "help"])
+def welcome(m):
+    d = get_user(m.from_user)
+    bot.reply_to(
+        m,
+        f"🏗 <b>Панель — {esc(SK_NAME)}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"Привет, <b>{esc(m.from_user.first_name)}</b>!\n"
+        f"🎖 Ранг: <b>{r_title(d[3])}</b>\n"
+        f"🎯 Норма: <b>{MAX_BUILDS}</b> строек\n"
+        f"📖 Все команды — кнопка ниже или /help",
+        reply_markup=main_menu(),
+    )
+
+@bot.message_handler(content_types=["new_chat_members"])
+def on_join(m):
+    me = bot.get_me()
+    for u in m.new_chat_members:
+        if u.id == me.id:
+            cursor.execute("INSERT OR IGNORE INTO members (user_id, tg_name, rank) VALUES (?, 'Владелец СК', 5)", (OWNER_ID,))
+            cursor.execute("UPDATE members SET rank=5 WHERE user_id=?", (OWNER_ID,))
+            conn.commit()
+            bot.send_message(m.chat.id, f"🏗 <b>Бот «{esc(SK_NAME)}» подключен!</b>\n👑 <a href='tg://user?id={OWNER_ID}'>Владелец компании</a> получил <b>5-й ранг</b>!\n📖 Нажми /help для открытия меню.")
+        elif not u.is_bot:
+            get_user(u)
+            bot.send_message(m.chat.id, f"👋 Добро пожаловать в <b>{esc(SK_NAME)}</b>, {user_link(u)}!\n📌 Установи ник: <code>/tag Имя_Фамилия</code>")
+
+# ============ КНОПКИ ============
+@bot.callback_query_handler(func=lambda c: True)
+def callbacks(c):
+    try: bot.answer_callback_query(c.id)
+    except Exception: pass
+
+    data = c.data or ""
+    chat_id = c.message.chat.id
+
+    if data == "my_stat":
+        d = get_user(c.from_user)
+        tot = d[4] + d[5] + d[6]
+        bot.send_message(chat_id, f"📋 <b>Карточка</b>\n👤 <b>{esc(d[2])}</b> ({esc(d[1])})\n🎖 {r_title(d[3])}\n🏗 <b>{tot}/{MAX_BUILDS}</b>\n{pbar(tot, MAX_BUILDS)}\nН: <b>{d[4]}</b> | С: <b>{d[5]}</b> | В: <b>{d[6]}</b>\n⚠️ Выг: <b>{d[7]}/{MAX_WARNS}</b> | Преды: <b>{d[8]}</b>")
+
+    elif data == "list_sk":
+        cursor.execute("SELECT tg_name, game_tag, rank, low_builds, mid_builds, high_builds, warns FROM members ORDER BY rank DESC, (low_builds+mid_builds+high_builds) DESC")
+        rows = cursor.fetchall()
+        if not rows:
+            bot.send_message(chat_id, "🏢 Состав пуст.")
+            return
+        lines = [f"🏢 <b>Состав ({len(rows)} чел.)</b>"]
+        for i, r in enumerate(rows, 1):
+            tot = r[3] + r[4] + r[5]
+            lines.append(f"{i}. {r_icon(r[2])} <b>{esc(r[1])}</b> ({esc(r[0])}) — <b>{tot}/{MAX_BUILDS}</b> [Выг: {r[6]}/{MAX_WARNS}]")
+        text = "\n".join(lines)
+        for chunk in [text[i:i+4000] for i in range(0, len(text), 4000)]:
+            bot.send_message(chat_id, chunk)
+
+    elif data == "top_sk":
+        cursor.execute("SELECT game_tag, tg_name, (low_builds+mid_builds+high_builds) as tot FROM members ORDER BY tot DESC, rank DESC LIMIT 15")
+        rows = cursor.fetchall()
+        med = ["🥇", "🥈", "🥉"]
+        lines = ["🏆 <b>Топ строителей</b>"]
+        for i, r in enumerate(rows, 1):
+            place = med[i - 1] if i <= 3 else f"{i}."
+            lines.append(f"{place} <b>{esc(r[0])}</b> ({esc(r[1])}) — <b>{r[2]}/{MAX_BUILDS}</b>")
+        bot.send_message(chat_id, "\n".join(lines))
+
+    elif data == "help_cmds":
+        bot.send_message(chat_id, "📖 <b>Команды СК (все через /)</b>\n\n<b>👷 Работник [1]:</b>\n/tag Ник — установить игровой ник\n/stat — моя карточка\n/sostav — состав СК\n/top — топ строителей\n/help — это меню\n\n<b>📋 Бригадир [2]:</b>\n/н или /plus — засчитать низкую стройку\n/с — засчитать среднюю\n/в — засчитать высокую\n/н_минус, /с_минус, /в_минус — вычесть\n<i>(работает в ответ на сообщение игрока)</i>\n\n<b>🛡 Заместитель [3]:</b>\n/tag @user Ник — сменить ник другому\n/warn /unwarn — выговор\n/pred /unpred — пред\n/mute 30 /unmute — мут\n/kick — кик\n\n<b>⭐️ Главный зам [4]:</b>\n/glzam /unglzam — главный зам\n/zam /unzam — зам\n/brigadir /unbrigadir — бригадир\n/reset — обнулить все стройки\n\n<b>👑 Владелец [5]:</b> всё выше + снятие главного зама")
+
+# ============ КОМАНДЫ ============
+@bot.message_handler(content_types=["text", "photo", "document"])
+def main_handler(m):
+    if m.from_user.is_bot: return
+    get_user(m.from_user)
+    s_rank = get_rank(m.from_user.id)
+    t = (m.text or "").strip()
+    if not t.startswith("/"): return
+    parts = t.split()
+    cmd = parts[0].lower().split("@")[0]
+
+    # Назначения
+    if m.reply_to_message and s_rank >= 4:
+        trg = m.reply_to_message.from_user
+        if trg.id != OWNER_ID and not trg.is_bot:
+            d = get_user(trg)
+            rc = {"/glzam": (4, "⭐️ Назначен Главный зам [4]"), "/unglzam": (1, "📉 Снят Главный зам"), "/zam": (3, "🛡 Назначен Заместитель [3]"), "/unzam": (1, "📉 Снят Заместитель"), "/brigadir": (2, "📋 Назначен Бригадир [2]"), "/unbrigadir": (1, "📉 Снят Бригадир")}
+            if cmd in rc:
+                if cmd == "/unglzam" and s_rank < 5: return
+                nr, txt = rc[cmd]
+                cursor.execute("UPDATE members SET rank=? WHERE user_id=?", (nr, trg.id))
+                conn.commit()
+                bot.reply_to(m, f"{txt}: <b>{esc(d[2])}</b> ({esc(trg.first_name)})")
+                return
+
+    # Тег
+    if cmd == "/tag":
+        if len(parts) < 2:
+            bot.reply_to(m, "❌ Используй: <code>/tag Имя_Фамилия</code>")
+            return
+        trg = m.reply_to_message.from_user if (m.reply_to_message and s_rank >= 3) else m.from_user
+        get_user(trg)
+        tag = " ".join(parts[1:]).strip()[:64]
+        cursor.execute("UPDATE members SET game_tag=? WHERE user_id=?", (tag, trg.id))
+        conn.commit()
+        bot.reply_to(m, f"🏷 Тег для <b>{esc(trg.first_name)}</b>: <b>{esc(tag)}</b>")
+        return
+
+    # Стройки
+    build_cmds = ("/н", "/с", "/в", "/plus", "/plus_n", "/plus_s", "/plus_v", "/н_минус", "/с_минус", "/в_минус", "/minus_n", "/minus_s", "/minus_v")
+    if cmd in build_cmds:
+        if not m.reply_to_message:
+            bot.reply_to(m, "❌ Ответь на сообщение игрока, чтобы засчитать стройку.")
+            return
+        if s_rank < 2:
+            bot.reply_to(m, "❌ Нужен ранг Бригадир [2] и выше.")
+            return
+        trg = m.reply_to_message.from_user
+        if trg.is_bot: return
+        d = get_user(trg)
+        l, mid, h = d[4], d[5], d[6]
+        if cmd in ("/с", "/plus_s"): mid += 1; bt = "🔸 Средний"; act = "✅ Засчитана стройка"
+        elif cmd in ("/в", "/plus_v"): h += 1; bt = "💎 Высокий"; act = "✅ Засчитана стройка"
+        elif cmd in ("/н", "/plus", "/plus_n"): l += 1; bt = "🔹 Низкий"; act = "✅ Засчитана стройка"
+        elif cmd in ("/с_минус", "/minus_s"): mid = max(0, mid - 1); bt = "🔸 Средний"; act = "➖ Вычтена стройка"
+        elif cmd in ("/в_минус", "/minus_v"): h = max(0, h - 1); bt = "💎 Высокий"; act = "➖ Вычтена стройка"
+        elif cmd in ("/н_минус", "/minus_n"): l = max(0, l - 1); bt = "🔹 Низкий"; act = "➖ Вычтена стройка"
+        tot = l + mid + h
+        cursor.execute("UPDATE members SET low_builds=?, mid_builds=?, high_builds=? WHERE user_id=?", (l, mid, h, trg.id))
+        conn.commit()
+        lim = f"\n🎉 <b>ЛИМИТ {MAX_BUILDS} ВЫПОЛНЕН!</b>" if tot >= MAX_BUILDS else ""
+        bot.reply_to(m, f"<b>{act}</b> ({bt})\n👷 <b>{esc(d[2])}</b> ({esc(trg.first_name)})\n📊 <b>{tot}/{MAX_BUILDS}</b> (Н:{l} | С:{mid} | В:{h})\n{pbar(tot, MAX_BUILDS)}{lim}")
+        return
+
+    # Стата
+    if cmd == "/stat":
+        trg = m.reply_to_message.from_user if m.reply_to_message else m.from_user
+        d = get_user(trg)
+        tot = d[4] + d[5] + d[6]
+        bot.reply_to(m, f"📋 <b>Карточка</b>\n👤 <b>{esc(d[2])}</b> ({esc(d[1])})\n🎖 {r_title(d[3])}\n🏗 <b>{tot}/{MAX_BUILDS}</b>\n{pbar(tot, MAX_BUILDS)}\nН: <b>{d[4]}</b> | С: <b>{d[5]}</b> | В: <b>{d[6]}</b>\n⚠️ Выг: <b>{d[7]}/{MAX_WARNS}</b> | Преды: <b>{d[8]}</b>")
+        return
+
+    # Состав
+    if cmd == "/sostav":
+        cursor.execute("SELECT tg_name, game_tag, rank, low_builds, mid_builds, high_builds, warns FROM members ORDER BY rank DESC, (low_builds+mid_builds+high_builds) DESC")
+        rows = cursor.fetchall()
+        lines = [f"🏢 <b>Состав ({len(rows)} чел.)</b>"]
+        for i, r in enumerate(rows, 1):
+            tot = r[3] + r[4] + r[5]
+            lines.append(f"{i}. {r_icon(r[2])} <b>{esc(r[1])}</b> ({esc(r[0])}) — <b>{tot}/{MAX_BUILDS}</b> [Выг: {r[6]}/{MAX_WARNS}]")
+        text = "\n".join(lines)
+        for chunk in [text[i:i+4000] for i in range(0, len(text), 4000)]:
+            bot.reply_to(m, chunk)
+        return
+
+    # Топ
+    if cmd == "/top":
+        cursor.execute("SELECT game_tag, tg_name, (low_builds+mid_builds+high_builds) as tot FROM members ORDER BY tot DESC, rank DESC LIMIT 15")
+        rows = cursor.fetchall()
+        med = ["🥇", "🥈", "🥉"]
+        lines = ["🏆 <b>Топ строителей</b>"]
+        for i, r in enumerate(rows, 1):
+            place = med[i - 1] if i <= 3 else f"{i}."
+            lines.append(f"{place} <b>{esc(r[0])}</b> ({esc(r[1])}) — <b>{r[2]}/{MAX_BUILDS}</b>")
+        bot.reply_to(m, "\n".join(lines))
+        return
+
+    # Модерация
+    if m.reply_to_message and s_rank >= 3:
+        trg = m.reply_to_message.from_user
+        if trg.id == OWNER_ID: return
+        d = get_user(trg)
+
+        if cmd == "/warn":
+            w = d[7] + 1
+            cursor.execute("UPDATE members SET warns=? WHERE user_id=?", (w, trg.id))
+            conn.commit()
+            if w >= MAX_WARNS:
+                try:
+                    bot.ban_chat_member(m.chat.id, trg.id)
+                    bot.unban_chat_member(m.chat.id, trg.id)
+                    cursor.execute("DELETE FROM members WHERE user_id=?", (trg.id,))
+                    conn.commit()
+                    bot.reply_to(m, f"🚫 <b>{esc(d[2])}</b> получил <b>{w}/{MAX_WARNS}</b> выговоров и кикнут!")
+                except Exception: bot.reply_to(m, f"⚠️ У <b>{esc(d[2])}</b> <b>{w}/{MAX_WARNS}</b> выговоров (нужны права админа)")
+            else: bot.reply_to(m, f"⚠️ Выговор <b>{esc(d[2])}</b>: <b>{w}/{MAX_WARNS}</b>")
+        elif cmd == "/unwarn":
+            w = max(0, d[7] - 1)
+            cursor.execute("UPDATE members SET warns=? WHERE user_id=?", (w, trg.id))
+            conn.commit()
+            bot.reply_to(m, f"✅ Снят выговор у <b>{esc(d[2])}</b>: <b>{w}/{MAX_WARNS}</b>")
+        elif cmd == "/pred":
+            p = d[8] + 1
+            cursor.execute("UPDATE members SET preds=? WHERE user_id=?", (p, trg.id))
+            conn.commit()
+            bot.reply_to(m, f"🔸 Пред <b>{esc(d[2])}</b> (Всего: <b>{p}</b>)")
+        elif cmd == "/unpred":
+            p = max(0, d[8] - 1)
+            cursor.execute("UPDATE members SET preds=? WHERE user_id=?", (p, trg.id))
+            conn.commit()
+            bot.reply_to(m, f"✅ Снят пред у <b>{esc(d[2])}</b> (Осталось: <b>{p}</b>)")
+        elif cmd == "/mute":
+            mins = 30
+            if len(parts) > 1:
+                try: mins = int(parts[1])
+                except ValueError: mins = 30
+            try:
+                bot.restrict_chat_member(m.chat.id, trg.id, until_date=int(time.time()) + mins * 60, can_send_messages=False)
+                bot.reply_to(m, f"🔇 <b>{esc(d[2])}</b> в муте на <b>{mins} мин.</b>")
+            except Exception: bot.reply_to(m, "❌ Нет прав админа для мута.")
+        elif cmd == "/unmute":
+            try:
+                bot.restrict_chat_member(m.chat.id, trg.id, can_send_messages=True, can_send_media_messages=True, can_send_other_messages=True, can_add_web_page_previews=True)
+                bot.reply_to(m, f"🔊 С <b>{esc(d[2])}</b> снят мут.")
+            except Exception: bot.reply_to(m, "❌ Нет прав админа.")
+        elif cmd == "/kick":
+            try:
+                bot.ban_chat_member(m.chat.id, trg.id)
+                bot.unban_chat_member(m.chat.id, trg.id)
+                cursor.execute("DELETE FROM members WHERE user_id=?", (trg.id,))
+                conn.commit()
+                bot.reply_to(m, f"🥾 <b>{esc(d[2])}</b> кикнут из СК.")
+            except Exception: bot.reply_to(m, "❌ Нет прав админа для кика.")
+        return
+
+    if cmd == "/reset" and s_rank >= 4:
+        cursor.execute("UPDATE members SET low_builds=0, mid_builds=0, high_builds=0")
+        conn.commit()
+        bot.reply_to(m, "🔄 Все стройки обнулены!")
+        return
+
+# ============ ЗАПУСК С АВТОПЕРЕЗАПУСКОМ ============
+print("🚀 Запуск бота...")
+
+while True:
+    try:
+        try:
+            bot.send_message(OWNER_ID, f"🟢 <b>Бот «{esc(SK_NAME)}» запущен!</b>\n👑 Ваш ранг: <b>Владелец компании [5]</b>\n📖 /help — меню")
+        except Exception as e: print("⚠️ Приветствие не отправлено:", e)
+        print("✅ BOT STARTED SUCCESSFULLY!")
+        bot.infinity_polling(skip_pending=True, timeout=60, long_polling_timeout=30)
+    except KeyboardInterrupt:
+        print("\n⛔ Остановлено вручную.")
+        break
+    except Exception as e:
+        print(f"\n💥 Бот упал: {e}")
+        print("⏳ Перезапуск через 5 секунд...")
+        time.sleep(5)
